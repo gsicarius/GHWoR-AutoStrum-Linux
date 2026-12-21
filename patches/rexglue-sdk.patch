@@ -1,0 +1,767 @@
+diff --git a/src/ui/game_menu.cpp b/src/ui/game_menu.cpp
+index 8c2aa1bd..28207527 100644
+--- a/src/ui/game_menu.cpp
++++ b/src/ui/game_menu.cpp
+@@ -28,6 +28,7 @@
+ 
+ #include <rex/input_keys.h>
+ #include <rex/logging/log_category.h>
++#include <rex/string/text.h>
+ #include <rex/ui/style.h>
+ #include <rex/ui/ui_system.h>
+ 
+@@ -607,7 +608,7 @@ class GameMenu::Panel final : public DialogBase {
+     auto found = pictures_.find(path);
+     if (found == pictures_.end()) {
+       std::unique_ptr<ImTextureData> texture;
+-      std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
++      std::ifstream file(rex::string::to_path(path), std::ios::binary);
+       const std::vector<u8> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+       int width = 0, height = 0;
+       std::vector<u8> rgba = bytes.empty() ? std::vector<u8>()
+diff --git a/src/ui/imgui_host.cpp b/src/ui/imgui_host.cpp
+index b45b2da4..538e4579 100644
+--- a/src/ui/imgui_host.cpp
++++ b/src/ui/imgui_host.cpp
+@@ -509,7 +509,7 @@ void ImGuiHost::HandleEvent(InputEvent& event) {
+     case Type::kWheel: {
+       ContextScope scope(context_);
+       SwitchToPhysicalMouseAndUpdateMousePosition(event);
+-      ImGui::GetIO().MouseWheel += event.scroll_y;
++      ImGui::GetIO().AddMouseWheelEvent(event.scroll_x, event.scroll_y);
+       break;
+     }
+     default:
+@@ -545,19 +545,15 @@ void ImGuiHost::OnMouseButton(const InputEvent& e, bool is_down) {
+     default:
+       break;
+   }
+-  if (button < 0 || button >= std::ssize(io.MouseDown)) {
++  if (button < 0 || button >= std::ssize(physical_mouse_down_)) {
+     return;
+   }
+-  if (is_down && !io.MouseDown[button]) {
+-    if (!ImGui::IsAnyMouseDown() && hooks_.set_mouse_capture) {
+-      hooks_.set_mouse_capture(true);
+-    }
+-    io.MouseDown[button] = true;
+-  } else if (!is_down && io.MouseDown[button]) {
+-    io.MouseDown[button] = false;
+-    if (!ImGui::IsAnyMouseDown() && hooks_.set_mouse_capture) {
+-      hooks_.set_mouse_capture(false);
+-    }
++  const bool was_down = physical_mouse_down_[0] || physical_mouse_down_[1];
++  physical_mouse_down_[button] = is_down;
++  io.AddMouseButtonEvent(button, is_down);
++  const bool any_down = physical_mouse_down_[0] || physical_mouse_down_[1];
++  if (was_down != any_down && hooks_.set_mouse_capture) {
++    hooks_.set_mouse_capture(any_down);
+   }
+ }
+ 
+@@ -568,8 +564,10 @@ void ImGuiHost::OnTouch(TouchEvent& e) {
+   u32 pointer_id = e.GetPointerID();
+   if (action == TouchEvent::Action::kDown) {
+     if (touch_pointer_id_ == TouchEvent::kPointerIDNone) {
+-      if (ImGui::IsAnyMouseDown()) {
+-        std::memset(io.MouseDown, 0, sizeof(io.MouseDown));
++      if (physical_mouse_down_[0] || physical_mouse_down_[1]) {
++        physical_mouse_down_.fill(false);
++        io.AddMouseButtonEvent(0, false);
++        io.AddMouseButtonEvent(1, false);
+         if (hooks_.set_mouse_capture) {
+           hooks_.set_mouse_capture(false);
+         }
+@@ -581,11 +579,11 @@ void ImGuiHost::OnTouch(TouchEvent& e) {
+   }
+   UpdateMousePosition(e.GetX(), e.GetY());
+   if (action == TouchEvent::Action::kUp || action == TouchEvent::Action::kCancel) {
+-    io.MouseDown[0] = false;
++    io.AddMouseButtonEvent(0, false);
+     touch_pointer_id_ = TouchEvent::kPointerIDNone;
+     reset_mouse_position_after_next_frame_ = true;
+   } else {
+-    io.MouseDown[0] = true;
++    io.AddMouseButtonEvent(0, true);
+     reset_mouse_position_after_next_frame_ = false;
+   }
+ }
+@@ -593,12 +591,12 @@ void ImGuiHost::OnTouch(TouchEvent& e) {
+ void ImGuiHost::ClearInput() {
+   ContextScope scope(context_);
+   auto& io = ImGui::GetIO();
+-  if (touch_pointer_id_ == TouchEvent::kPointerIDNone && ImGui::IsAnyMouseDown() &&
+-      hooks_.set_mouse_capture) {
++  if ((physical_mouse_down_[0] || physical_mouse_down_[1]) && hooks_.set_mouse_capture) {
+     hooks_.set_mouse_capture(false);
+   }
+-  io.MousePos = ImVec2(-FLT_MAX, -FLT_MAX);
+-  std::memset(io.MouseDown, 0, sizeof(io.MouseDown));
++  physical_mouse_down_.fill(false);
++  io.ClearEventsQueue();
++  io.ClearInputMouse();
+   io.ClearInputKeys();
+   touch_pointer_id_ = TouchEvent::kPointerIDNone;
+   reset_mouse_position_after_next_frame_ = false;
+@@ -643,8 +641,7 @@ void ImGuiHost::OnKey(InputEvent& e, bool is_down) {
+ void ImGuiHost::UpdateMousePosition(f32 x, f32 y) {
+   ContextScope scope(context_);
+   auto& io = ImGui::GetIO();
+-  io.MousePos.x = x / content_scale_;
+-  io.MousePos.y = y / content_scale_;
++  io.AddMousePosEvent(x / content_scale_, y / content_scale_);
+ }
+ 
+ void ImGuiHost::SwitchToPhysicalMouseAndUpdateMousePosition(const InputEvent& e) {
+@@ -652,7 +649,7 @@ void ImGuiHost::SwitchToPhysicalMouseAndUpdateMousePosition(const InputEvent& e)
+   if (touch_pointer_id_ != TouchEvent::kPointerIDNone) {
+     touch_pointer_id_ = TouchEvent::kPointerIDNone;
+     auto& io = ImGui::GetIO();
+-    std::memset(io.MouseDown, 0, sizeof(io.MouseDown));
++    io.AddMouseButtonEvent(0, false);
+   }
+   reset_mouse_position_after_next_frame_ = false;
+   UpdateMousePosition(e.x, e.y);
+diff --git a/src/ui/imgui_host.h b/src/ui/imgui_host.h
+index fc88f258..39574109 100644
+--- a/src/ui/imgui_host.h
++++ b/src/ui/imgui_host.h
+@@ -102,6 +102,7 @@ class ImGuiHost final {
+   std::vector<std::unique_ptr<IDialog>> owned_;
+   std::vector<std::unique_ptr<IDialog>> retired_;
+   size_t dialog_loop_next_index_ = SIZE_MAX;
++  std::array<bool, 2> physical_mouse_down_{};
+   u32 touch_pointer_id_ = TouchEvent::kPointerIDNone;
+   bool reset_mouse_position_after_next_frame_ = false;
+   bool text_input_active_ = false;
+diff --git a/src/ui/overlay/achievement_overlay.cpp b/src/ui/overlay/achievement_overlay.cpp
+index 53dd660f..2e26a3ed 100644
+--- a/src/ui/overlay/achievement_overlay.cpp
++++ b/src/ui/overlay/achievement_overlay.cpp
+@@ -47,11 +47,7 @@ ImTextureData* AchievementsOverlayDialog::GetIcon(const Achievement& achievement
+   return icon_cache_ ? icon_cache_->GetIcon(achievement) : nullptr;
+ }
+ 
+-bool AchievementsOverlayDialog::Draw(ImGuiIO& io) {
+-  IUISystem& ui = context_.base.ui;
+-  const u32 language = ui.GetOverlayLanguage();
+-  const AchievementTexts& texts = AchievementTextsFor(language);
+-
++std::vector<Achievement> AchievementsOverlayDialog::ReadAchievements(u32 language) {
+   IAchievementRegistry* source = context_.achievements;
+   std::vector<Achievement> achievements;
+   if (source) {
+@@ -72,6 +68,75 @@ bool AchievementsOverlayDialog::Draw(ImGuiIO& io) {
+     localized_language_ = 0;
+   }
+ 
++  return achievements;
++}
++
++void AchievementsOverlayDialog::DrawEmbedded() {
++  // Use the same live achievement registry, localization and icons as the F7 overlay.
++  constexpr u32 language = 5;  // Spanish
++  const auto achievements = ReadAchievements(language);
++  if (achievements.empty()) {
++    ImGui::TextWrapped("Los logros estarán disponibles cuando cargue el juego.");
++    return;
++  }
++  int unlocked = 0;
++  u32 earned = 0, total = 0;
++  for (const auto& achievement : achievements) {
++    total += achievement.gamerscore;
++    if (achievement.unlocked) {
++      ++unlocked;
++      earned += achievement.gamerscore;
++    }
++  }
++  ImGui::Text("%d de %zu logros desbloqueados", unlocked, achievements.size());
++  ImGui::SameLine();
++  ImGui::TextDisabled("%u / %u G", earned, total);
++  ImGui::ProgressBar(static_cast<float>(unlocked) / achievements.size(), ImVec2(-1, 8.0f), "");
++  ImGui::SetNextItemWidth(200.0f);
++  ImGui::Combo("##achievement_filter", &filter_, "Todos\0Desbloqueados\0Pendientes\0");
++  ImGui::Spacing();
++  if (ImGui::BeginChild("##embedded_achievements", ImVec2(0, 0))) {
++    for (size_t i = 0; i < achievements.size(); ++i) {
++      const auto& state = achievements[i];
++      if ((filter_ == 1 && !state.unlocked) || (filter_ == 2 && state.unlocked)) continue;
++      const auto& achievement = localized_[i];
++      const bool secret = !state.unlocked && IsSecretAchievement(achievement);
++      ImGui::PushID(static_cast<int>(state.id));
++      if (auto* icon = secret ? nullptr : GetIcon(achievement)) {
++        ImGui::ImageWithBg(icon->GetTexRef(), ImVec2(48, 48), ImVec2(0, 0), ImVec2(1, 1),
++                           ImVec4(0, 0, 0, 0), state.unlocked ? ImVec4(1, 1, 1, 1)
++                                                               : ImVec4(0.45f, 0.45f, 0.45f, 1));
++      } else {
++        ImGui::Dummy(ImVec2(48, 48));
++      }
++      ImGui::SameLine();
++      ImGui::BeginGroup();
++      ImGui::TextColored(state.unlocked ? ImVec4(0.54f, 0.88f, 0.57f, 1) : ImVec4(0.85f, 0.85f, 0.85f, 1),
++                         "%s", secret ? "Logro secreto" : achievement.label.c_str());
++      ImGui::TextDisabled("%u G  ·  %s", state.gamerscore, state.unlocked ? "Desbloqueado" : "Pendiente");
++      if (!secret) {
++        ImGui::TextWrapped("%s", (state.unlocked ? achievement.description : achievement.unachieved_description).c_str());
++      }
++      if (state.unlocked) {
++        const std::string date = dialog::FormatDate(state.unlock_time, language);
++        if (!date.empty()) ImGui::TextDisabled("%s", date.c_str());
++      }
++      ImGui::EndGroup();
++      ImGui::PopID();
++      ImGui::Separator();
++    }
++  }
++  ImGui::EndChild();
++}
++
++bool AchievementsOverlayDialog::Draw(ImGuiIO& io) {
++  IUISystem& ui = context_.base.ui;
++  const u32 language = ui.GetOverlayLanguage();
++  const AchievementTexts& texts = AchievementTextsFor(language);
++
++  IAchievementRegistry* source = context_.achievements;
++  const auto achievements = ReadAchievements(language);
++
+   int unlocked_count = 0;
+   int total_gs = 0;
+   int earned_gs = 0;
+diff --git a/src/ui/overlay/achievement_overlay.h b/src/ui/overlay/achievement_overlay.h
+index e466206a..3080d7c5 100644
+--- a/src/ui/overlay/achievement_overlay.h
++++ b/src/ui/overlay/achievement_overlay.h
+@@ -42,8 +42,10 @@ class AchievementsOverlayDialog : public DialogBase {
+   bool NeedsContinuousPaint() const override { return false; }
+ 
+   bool Draw(ImGuiIO& io) override;
++  void DrawEmbedded();
+ 
+  private:
++  std::vector<Achievement> ReadAchievements(u32 language);
+   ImTextureData* GetIcon(const Achievement& achievement);
+ 
+   const ModuleOverlayContext& context_;
+@@ -51,6 +53,7 @@ class AchievementsOverlayDialog : public DialogBase {
+   /** The achievements' texts in the overlays' language, made again when it or the list changes. */
+   std::vector<Achievement> localized_;
+   u32 localized_language_ = 0;
++  int filter_ = 0;
+ };
+ 
+ }  // namespace rex::ui
+diff --git a/src/ui/overlay/settings_overlay.cpp b/src/ui/overlay/settings_overlay.cpp
+index b4bfa650..5375c75d 100644
+--- a/src/ui/overlay/settings_overlay.cpp
++++ b/src/ui/overlay/settings_overlay.cpp
+@@ -29,7 +29,8 @@ SettingsOverlayDialog::SettingsOverlayDialog(const ModuleOverlayContext& context
+       settings_(context.base.settings),
+       key_bindings_(context.base.key_bindings),
+       input_(context.base.input),
+-      input_settings_(context.base.input_settings) {
++      input_settings_(context.base.input_settings),
++      achievements_(context) {
+   config_path_ = REX_PATHS().config_file.Get();
+ }
+ 
+@@ -191,6 +192,78 @@ static rex::KeyModifiers HeldModifiers(const ImGuiIO& io) {
+   return mods;
+ }
+ 
++namespace {
++
++enum Page { kControls, kVideo, kAudio, kGame, kAchievements, kAdvanced };
++struct MenuSetting {
++  Page page;
++  const char* key;
++  const char* label;
++};
++
++constexpr MenuSetting kMenuSettings[] = {
++    {kControls, "hid.mnk_mode", "Usar teclado"},
++    {kControls, "hid.gamepad_subtype", "Tipo de control"},
++    {kControls, "hid.gamepad_guitar_layout", "Distribución del mando"},
++    {kControls, "hid.vibration", "Vibración"},
++    {kControls, "hid.keybind_a", "Traste verde / confirmar"},
++    {kControls, "hid.keybind_b", "Traste rojo / volver"},
++    {kControls, "hid.keybind_y", "Traste amarillo"},
++    {kControls, "hid.keybind_x", "Traste azul"},
++    {kControls, "hid.keybind_left_shoulder", "Traste naranja"},
++    {kControls, "hid.keybind_dpad_up", "Rasguear arriba"},
++    {kControls, "hid.keybind_dpad_down", "Rasguear abajo"},
++    {kControls, "hid.keybind_back", "Poder estelar"},
++    {kControls, "hid.keybind_start", "Pausa / inicio"},
++    {kControls, "hid.keybind_rstick_right", "Palanca de vibrato"},
++    {kControls, "hid.mnk_tap_target", "Rasgueo al pulsar teclado"},
++    {kControls, "hid.gamepad_tap_target", "Rasgueo al pulsar mando"},
++    {kControls, "hid.mnk_tap_window_ms", "Ventana del acorde (ms)"},
++    {kControls, "hid.gamepad_device_subtypes", "Tipo por dispositivo"},
++    {kControls, "hid.sdl.gamepad_song_binds", "Asignaciones del mando"},
++    {kVideo, "ui.fullscreen", "Pantalla completa"},
++    {kVideo, "ui.resolution", "Resolución (WxH)"},
++    {kVideo, "ui.video_mode_width", "Resolución horizontal"},
++    {kVideo, "ui.video_mode_height", "Resolución vertical"},
++    {kVideo, "ghwor.frame_rate", "Límite de FPS"},
++    {kVideo, "gpu.vsync", "Sincronización vertical"},
++    {kVideo, "gpu.resolution_scale_x", "Escala de renderizado X"},
++    {kVideo, "gpu.resolution_scale_y", "Escala de renderizado Y"},
++    {kVideo, "gpu.anisotropic_override", "Filtrado anisotrópico"},
++    {kVideo, "ghwor.ultrawide", "Pantalla ultrapanorámica"},
++    {kVideo, "ghwor.fx_bloom", "Resplandor"},
++    {kVideo, "ghwor.fx_motion_blur", "Desenfoque de movimiento"},
++    {kVideo, "ghwor.fx_depth_of_field", "Profundidad de campo"},
++    {kVideo, "ghwor.fx_ambient_occlusion", "Oclusión ambiental"},
++    {kAudio, "apu.mute", "Silenciar"},
++    {kAudio, "apu.gain", "Volumen general (1 = 100 %)"},
++    {kAudio, "apu.mute_unfocused", "Silenciar en segundo plano"},
++    {kAudio, "ghwor.crowd", "Público"},
++    {kAudio, "ghwor.whammy_sound", "Sonido de vibrato"},
++    {kAudio, "ghwor.star_power_reverb", "Reverberación del poder estelar"},
++    {kGame, "ghwor.hold_strum", "AutoStrum: mantener para repetir"},
++    {kGame, "ghwor.skip_intro", "Saltar introducción"},
++    {kGame, "ghwor.hit_preset", "Motor de notas"},
++    {kGame, "ghwor.hit_window_ms", "Ventana de acierto (ms)"},
++    {kGame, "ghwor.strum_leniency_ms", "Margen de rasgueo (ms)"},
++    {kGame, "ghwor.anti_ghosting", "Anti-ghosting"},
++    {kGame, "ghwor.show_lyrics", "Mostrar letras"},
++    {kGame, "ghwor.highway_scale", "Tamaño de la pista"},
++    {kGame, "ghwor.highway_opacity", "Opacidad de la pista"},
++    {kGame, "ghwor.highway_width", "Anchura de la pista"},
++    {kGame, "ghwor.clonehero_songs", "Canciones de Clone Hero"},
++    {kGame, "kernel.user_language", "Idioma del juego"},
++};
++
++const char* MenuLabel(std::string_view key) {
++  for (const auto& entry : kMenuSettings) {
++    if (key == entry.key) return entry.label;
++  }
++  return nullptr;
++}
++
++}  // namespace
++
+ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+   std::vector<rex::SettingBase*> vars = settings_.Enumerate();
+ #ifdef NDEBUG
+@@ -236,75 +309,146 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+     }
+   }
+ 
+-  const std::string search(search_buf_);
+-  const bool searching = !search.empty();
+ 
+-  ImGui::SetNextWindowSize(ImVec2(620, 480), ImGuiCond_FirstUseEver);
++  const ImVec2 size(std::min(950.0f, io.DisplaySize.x - 32.0f),
++                    std::min(660.0f, io.DisplaySize.y - 32.0f));
++  ImGui::SetNextWindowSize(size, ImGuiCond_FirstUseEver);
++  ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f),
++                          ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+   const Metrics& metrics = ui_.GetStyle().metrics;
+-  ImGui::SetNextWindowBgAlpha(metrics.window_alpha.panel);
+-  if (!ImGui::Begin("Settings##rex", nullptr, ImGuiWindowFlags_NoCollapse)) {
++  ImGui::PushFont(ui_.GetDialogFont(DialogFont::kRegular), 16.0f);
++  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 14));
++  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 10));
++  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(9, 6));
++  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
++  ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 5.0f);
++  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.075f, 0.080f, 0.095f, 0.98f));
++  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.94f, 0.94f, 0.94f, 1));
++  ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImVec4(0.65f, 0.66f, 0.70f, 1));
++  ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.24f, 0.25f, 0.29f, 1));
++  ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.16f, 0.17f, 0.20f, 1));
++  ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.19f, 0.20f, 0.23f, 1));
++  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.39f, 0.22f, 0.15f, 1));
++  ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.66f, 0.29f, 0.13f, 1));
++  ImGui::PushStyleColor(ImGuiCol_CheckMark, ImVec4(1.0f, 0.55f, 0.26f, 1));
++  ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.95f, 0.40f, 0.16f, 1));
++  ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.30f, 0.21f, 0.15f, 1));
++  ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.40f, 0.24f, 0.16f, 1));
++  ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ImVec4(0.13f, 0.14f, 0.16f, 1));
++  ImGui::PushStyleColor(ImGuiCol_Separator, ImVec4(0.24f, 0.25f, 0.29f, 1));
++  ImGui::PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.10f, 0.11f, 0.13f, 1));
++  ImGui::PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.38f, 0.39f, 0.42f, 1));
++  ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(0.55f, 0.55f, 0.59f, 1));
++  ImGui::PushStyleColor(ImGuiCol_ScrollbarGrabActive, ImVec4(0.72f, 0.34f, 0.18f, 1));
++  ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.25f, 0.25f, 0.29f, 1));
++  ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.29f, 0.23f, 0.19f, 1));
++  const auto restore_style = [&] {
++    ImGui::PopStyleColor(20);
++    ImGui::PopStyleVar(5);
++    ImGui::PopFont();
++  };
++  bool open = true;
++  if (!ImGui::Begin("Configuración##rex", &open, ImGuiWindowFlags_NoCollapse)) {
+     ImGui::End();
+-    return true;
++    restore_style();
++    return open;
+   }
+ 
+-  ImGui::SetNextItemWidth(-1.0f);
+-  ImGui::InputText("##search", search_buf_, sizeof(search_buf_));
+-  ImGui::SameLine(0, 0);
+-  ImGui::Dummy(ImVec2(0, 0));
+-
++  constexpr const char* pages[] = {"Controles", "Vídeo", "Audio", "Juego", "Logros", "Avanzado"};
++  const float tab_width = (ImGui::GetContentRegionAvail().x - 5 * ImGui::GetStyle().ItemSpacing.x) / 6;
++  for (int i = 0; i < 6; ++i) {
++    if (i) ImGui::SameLine();
++    ImGui::PushID(i);
++    const bool selected = page_ == i;
++    if (selected) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.66f, 0.29f, 0.13f, 1));
++    if (ImGui::Button(pages[i], ImVec2(tab_width, 36))) {
++      page_ = i;
++      capturing_bind_name_.clear();
++    }
++    if (selected) ImGui::PopStyleColor();
++    ImGui::PopID();
++  }
+   ImGui::Separator();
+-
+-  const f32 panel_width = metrics.side_panel_width;
+-  ImGui::BeginChild("##cats", ImVec2(panel_width, -metrics.footer_height), true);
+-
+-  std::function<void(const std::map<std::string, CatNode>&, int)> draw_tree;
+-  draw_tree = [&](const std::map<std::string, CatNode>& nodes, int depth) {
+-    for (auto& [key, node] : nodes) {
+-      if (node.children.empty()) {
+-        bool selected = (selected_category_ == node.full_path);
+-        if (depth > 0)
+-          ImGui::Indent(8.0f);
+-        if (ImGui::Selectable(node.label.c_str(), selected)) {
+-          selected_category_ = node.full_path;
+-        }
+-        if (depth > 0)
+-          ImGui::Unindent(8.0f);
+-      } else {
+-        ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow;
+-        if (node.has_direct_entries) {
+-          if (selected_category_ == node.full_path)
+-            flags |= ImGuiTreeNodeFlags_Selected;
+-        }
+-        bool open = ImGui::TreeNodeEx(node.label.c_str(), flags);
+-        if (ImGui::IsItemClicked() && node.has_direct_entries) {
+-          selected_category_ = node.full_path;
+-        }
+-        if (open) {
+-          draw_tree(node.children, depth + 1);
+-          ImGui::TreePop();
+-        }
++  if (page_ == kAchievements) {
++    achievements_.DrawEmbedded();
++    ImGui::End();
++    restore_style();
++    return open;
++  }
++  if (page_ == kControls) {
++    ImGui::TextWrapped("Activa el teclado y pulsa Cambiar junto al traste. Para un mando, elige el tipo y su distribución.");
++  } else if (page_ == kVideo) {
++    ImGui::TextWrapped("Configura la pantalla, los FPS y los efectos gráficos.");
++  } else if (page_ == kGame) {
++    ImGui::TextWrapped("Ajusta el motor de notas, la pista y otras preferencias del juego.");
++  }
++  if (page_ != kAdvanced) {
++    vars.clear();
++    for (const auto& entry : kMenuSettings) {
++      if (entry.page == page_) {
++        if (auto setting = settings_.Find(entry.key)) vars.push_back(*setting);
+       }
+     }
+-  };
+-  std::string root_label = rex::string::PathToUTF8(config_path_.stem());
+-  ImGuiTreeNodeFlags root_flags = ImGuiTreeNodeFlags_DefaultOpen;
+-  if (selected_category_.empty())
+-    root_flags |= ImGuiTreeNodeFlags_Selected;
+-  bool root_open = ImGui::TreeNodeEx(root_label.c_str(), root_flags);
+-  if (ImGui::IsItemClicked()) {
+-    selected_category_.clear();
+-  }
+-  if (root_open) {
+-    draw_tree(tree, 1);
+-    ImGui::TreePop();
+   }
++  if (page_ == kAdvanced) {
++    ImGui::SetNextItemWidth(-1.0f);
++    ImGui::InputTextWithHint("##search", "Buscar opciones...", search_buf_, sizeof(search_buf_));
++    ImGui::Separator();
++    const f32 panel_width = metrics.side_panel_width;
++    ImGui::BeginChild("##cats", ImVec2(panel_width, -metrics.footer_height), true);
++
++    std::function<void(const std::map<std::string, CatNode>&, int)> draw_tree;
++    draw_tree = [&](const std::map<std::string, CatNode>& nodes, int depth) {
++      for (auto& [key, node] : nodes) {
++        if (node.children.empty()) {
++          bool selected = (selected_category_ == node.full_path);
++          if (depth > 0)
++            ImGui::Indent(8.0f);
++          if (ImGui::Selectable(node.label.c_str(), selected)) {
++            selected_category_ = node.full_path;
++          }
++          if (depth > 0)
++            ImGui::Unindent(8.0f);
++        } else {
++          ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_OpenOnArrow;
++          if (node.has_direct_entries) {
++            if (selected_category_ == node.full_path)
++              flags |= ImGuiTreeNodeFlags_Selected;
++          }
++          bool open = ImGui::TreeNodeEx(node.label.c_str(), flags);
++          if (ImGui::IsItemClicked() && node.has_direct_entries) {
++            selected_category_ = node.full_path;
++          }
++          if (open) {
++            draw_tree(node.children, depth + 1);
++            ImGui::TreePop();
++          }
++        }
++      }
++    };
++    std::string root_label = rex::string::PathToUTF8(config_path_.stem());
++    ImGuiTreeNodeFlags root_flags = ImGuiTreeNodeFlags_DefaultOpen;
++    if (selected_category_.empty())
++      root_flags |= ImGuiTreeNodeFlags_Selected;
++    bool root_open = ImGui::TreeNodeEx(root_label.c_str(), root_flags);
++    if (ImGui::IsItemClicked()) {
++      selected_category_.clear();
++    }
++    if (root_open) {
++      draw_tree(tree, 1);
++      ImGui::TreePop();
++    }
+ 
+-  ImGui::EndChild();
++    ImGui::EndChild();
+ 
+-  ImGui::SameLine();
++    ImGui::SameLine();
++  }
++
++  const std::string search(search_buf_);
++  const bool searching = page_ == kAdvanced && !search.empty();
+ 
+   auto category_matches = [&](const std::string& cat) -> bool {
+-    if (selected_category_.empty())
++    if (page_ != kAdvanced || selected_category_.empty())
+       return true;
+     if (cat == selected_category_)
+       return true;
+@@ -318,11 +462,13 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+ 
+   auto is_keybind = [](const rex::SettingBase* v) -> bool { return v->GetConstraints().key_chord; };
+ 
+-  ImGui::BeginChild("##cvars", ImVec2(0, -metrics.footer_height), false);
++  ImGui::BeginChild("##cvars", ImVec2(0, -58.0f), false);
++  const float label_width = std::min(310.0f, ImGui::GetContentRegionAvail().x * 0.52f);
+   for (rex::SettingBase* var : vars) {
+     const rex::SettingConstraints& constraints = var->GetConstraints();
+     const std::string& name = var->GetName();
+     const std::string& description = var->GetHelp();
++    const char* friendly_label = page_ != kAdvanced ? MenuLabel(name) : nullptr;
+     if (!searching) {
+       if (!category_matches(var->GetOwner().GetScope())) {
+         continue;
+@@ -350,13 +496,13 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+       if (mnk_disabled)
+         ImGui::BeginDisabled();
+ 
+-      ImGui::Text("%-20s", description.c_str());
+-      ImGui::SameLine(240.0f);
++      ImGui::TextUnformatted(friendly_label ? friendly_label : description.c_str());
++      ImGui::SameLine(label_width);
+ 
+       bool is_capturing = (capturing_bind_name_ == name);
+ 
+       if (is_capturing) {
+-        ImGui::Button("Press any key...##v", ImVec2(metrics.button_width, 0));
++        ImGui::Button("Pulsa una tecla...##v", ImVec2(metrics.button_width, 0));
+ 
+         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+           capturing_bind_name_.clear();
+@@ -396,11 +542,11 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+         ImGui::SetNextItemWidth(80.0f);
+         ImGui::Text("%-10s", current_val.c_str());
+         ImGui::SameLine();
+-        if (input_ && ImGui::SmallButton("Rebind##v")) {
++        if (input_ && ImGui::SmallButton("Cambiar##v")) {
+           capturing_bind_name_ = name;
+         }
+         ImGui::SameLine();
+-        if (ImGui::SmallButton("Reset##v")) {
++        if (ImGui::SmallButton("Restablecer##v")) {
+           WarnIfFailed(name, settings_.Reset(name));
+         }
+       }
+@@ -421,7 +567,7 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+           ImGui::SameLine();
+           ImGui::TextColored(ToImVec4(ui_.GetStyle().settings.warning), "(!)");
+           if (ImGui::IsItemHovered()) {
+-            ImGui::SetTooltip("Key '%s' is also bound to %d other action(s)", current_val.c_str(),
++            ImGui::SetTooltip("La tecla '%s' también se usa en %d acciones", current_val.c_str(),
+                               conflict_count);
+           }
+         }
+@@ -434,8 +580,16 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+       ImGui::PopID();
+       continue;
+     } else {
+-      ImGui::TextColored(ToImVec4(LifecycleColor(constraints.mode, ui_.GetStyle().settings)),
+-                         "%-20s", name.c_str());
++      if (friendly_label) {
++        ImGui::TextUnformatted(friendly_label);
++        if (constraints.mode == rex::SettingMode::kRequiresRestart) {
++          ImGui::SameLine();
++          ImGui::TextDisabled("*");
++        }
++      } else {
++        ImGui::TextColored(ToImVec4(LifecycleColor(constraints.mode, ui_.GetStyle().settings)),
++                           "%s", name.c_str());
++      }
+       if (ImGui::IsItemHovered()) {
+         const char* lifecycle_label = "";
+         switch (constraints.mode) {
+@@ -458,10 +612,32 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+           ImGui::SetTooltip("[%s]", lifecycle_label);
+         }
+       }
+-      ImGui::SameLine(240.0f);
++      ImGui::SameLine(label_width);
+ 
+-      ImGui::SetNextItemWidth(metrics.value_width);
+-      if (var->GetType() == rex::SettingType::kBool) {
++      ImGui::SetNextItemWidth(std::min(220.0f, ImGui::GetContentRegionAvail().x));
++      if (page_ == kControls && (name == "hid.mnk_tap_target" || name == "hid.gamepad_tap_target")) {
++        bool enabled = current_val == "dpad_down";
++        if (ImGui::Checkbox("##v", &enabled)) {
++          WarnIfFailed(name, settings_.SetText(name, enabled ? "dpad_down" : ""));
++        }
++      } else if (page_ == kControls && (name == "hid.gamepad_subtype" || name == "hid.gamepad_guitar_layout")) {
++        struct Choice { const char* value; const char* label; };
++        constexpr Choice types[] = {{"0", "Mando estándar"}, {"6", "Guitarra"}, {"7", "Guitarra alternativa"},
++                                    {"8", "Batería"}, {"11", "Bajo"}};
++        constexpr Choice layouts[] = {{"guitar", "Guitarra Xbox 360"}, {"gh3", "Mando Guitar Hero III"}};
++        const std::span<const Choice> choices = name == "hid.gamepad_subtype" ?
++            std::span<const Choice>(types) : std::span<const Choice>(layouts);
++        const char* preview = current_val.c_str();
++        for (const auto& choice : choices) if (current_val == choice.value) preview = choice.label;
++        if (ImGui::BeginCombo("##v", preview)) {
++          for (const auto& choice : choices) {
++            if (ImGui::Selectable(choice.label, current_val == choice.value)) {
++              WarnIfFailed(name, settings_.SetText(name, choice.value));
++            }
++          }
++          ImGui::EndCombo();
++        }
++      } else if (var->GetType() == rex::SettingType::kBool) {
+         bool v = rex::string::from_string<bool>(current_val, false);
+         if (ImGui::Checkbox("##v", &v)) {
+           WarnIfFailed(name, settings_.SetText(name, v ? "true" : "false"));
+@@ -494,21 +670,18 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+                  var->GetType() == rex::SettingType::kU64) {
+         if (var->GetType() == rex::SettingType::kU32 || var->GetType() == rex::SettingType::kU64) {
+           u64 v = rex::string::from_string<u64>(current_val);
+-          if (ImGui::InputScalar("##v", ImGuiDataType_U64, &v) &&
+-              ImGui::IsItemDeactivatedAfterEdit()) {
++          if (ImGui::InputScalar("##v", ImGuiDataType_U64, &v)) {
+             WarnIfFailed(name, settings_.SetText(name, ClampUnsignedText(constraints, v)));
+           }
+         } else {
+           i64 v = rex::string::from_string<i64>(current_val);
+-          if (ImGui::InputScalar("##v", ImGuiDataType_S64, &v) &&
+-              ImGui::IsItemDeactivatedAfterEdit()) {
++          if (ImGui::InputScalar("##v", ImGuiDataType_S64, &v)) {
+             WarnIfFailed(name, settings_.SetText(name, ClampIntegerText(constraints, v)));
+           }
+         }
+       } else if (var->GetType() == rex::SettingType::kF64) {
+         f64 v = rex::string::from_string<f64>(current_val);
+-        if (ImGui::InputDouble("##v", &v, 0.0, 0.0, "%.4f") &&
+-            ImGui::IsItemDeactivatedAfterEdit()) {
++        if (ImGui::InputDouble("##v", &v, 0.0, 0.0, "%.4f")) {
+           if (constraints.min)
+             v = std::max(v, *constraints.min);
+           if (constraints.max)
+@@ -529,7 +702,7 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+ 
+     ImGui::PopID();
+   }
+-  for (rex::ConsoleCommand* command : commands) {
++  if (page_ == kAdvanced) for (rex::ConsoleCommand* command : commands) {
+     const std::string& name = command->GetName();
+     const std::string scope = name.substr(0, name.rfind('.'));
+     if (!searching ? !category_matches(scope)
+@@ -549,9 +722,9 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+   ImGui::EndChild();
+ 
+   ImGui::Separator();
+-  if (ImGui::Button("Save to config")) {
++  if (ImGui::Button("Guardar cambios", ImVec2(180, 34))) {
+     if (auto status = settings_.Save(config_path_); status) {
+-      save_result_ = "Saved";
++      save_result_ = "Guardado";
+       save_failed_ = false;
+     } else {
+       save_result_ = status.error().GetDescription();
+@@ -560,7 +733,7 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+     }
+   }
+   ImGui::SameLine();
+-  ImGui::TextDisabled("(%s)", rex::string::PathToUTF8(config_path_.filename()).c_str());
++  ImGui::TextDisabled("* Requiere reiniciar");
+   if (!save_result_.empty()) {
+     ImGui::SameLine();
+     if (save_failed_) {
+@@ -571,7 +744,8 @@ bool SettingsOverlayDialog::Draw(ImGuiIO& io) {
+   }
+ 
+   ImGui::End();
+-  return true;
++  restore_style();
++  return open;
+ }
+ 
+ }  // namespace rex::ui
+diff --git a/src/ui/overlay/settings_overlay.h b/src/ui/overlay/settings_overlay.h
+index 637921da..fb3940e8 100644
+--- a/src/ui/overlay/settings_overlay.h
++++ b/src/ui/overlay/settings_overlay.h
+@@ -16,6 +16,8 @@
+ #include <rex/platform.h>
+ #include <rex/settings_registry.h>
+ 
++#include "ui/overlay/achievement_overlay.h"
++
+ namespace rex {
+ namespace hid {
+ class InputSettings;
+@@ -37,6 +39,7 @@ class SettingsOverlayDialog : public DialogBase {
+   ~SettingsOverlayDialog();
+ 
+   bool Draw(ImGuiIO& io) override;
++  bool WantsExclusiveInput() const override { return true; }
+ 
+  private:
+   IUISystem& ui_;
+@@ -49,6 +52,8 @@ class SettingsOverlayDialog : public DialogBase {
+   bool save_failed_ = false;
+   char search_buf_[128] = {};
+   std::string selected_category_;
++  int page_ = 0;
++  AchievementsOverlayDialog achievements_;
+   std::string capturing_bind_name_;
+ };
+ 
+diff --git a/src/xam/online/udp_transport.cpp b/src/xam/online/udp_transport.cpp
+index be4b424a..9f7fc73d 100644
+--- a/src/xam/online/udp_transport.cpp
++++ b/src/xam/online/udp_transport.cpp
+@@ -138,7 +138,9 @@ class UdpTransport final : public Transport {
+ 
+  private:
+   NativeSocket socket_ = kNoSocket;
++#if REX_PLATFORM_WIN32
+   bool wsa_started_ = false;
++#endif
+   u8 buffer_[2048];
+ };
+ 

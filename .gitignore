@@ -1,0 +1,8 @@
+/dist/
+/game/
+*.iso
+*.xiso
+__pycache__/
+/source/thirdparty/
+/source/recomp_launcher/
+/source/native_x_renderer/

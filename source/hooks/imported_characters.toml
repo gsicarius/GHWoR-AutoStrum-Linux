@@ -1,0 +1,36 @@
+# Characters imported from other Guitar Hero games (src/imported_characters.cpp, ghwor_imported_characters, on;
+# local_docs/87). Their pieces are in an archive of our own, registered with the game's archive manager before
+# cas_pieces.
+[[midasm_hook]]
+address = 0x825084CC   # bl 0x82507B48 (sub_82508470 = LoadArchive: the archive's registration, r3 manager, r4 path)
+name = "GHWoRImportedArchiveHook"
+registers = ["r1", "r3", "r4", "r5"]
+[[midasm_hook]]
+address = 0x821CDD18   # mr r3,r26 (CharacterProfileInitGlobalTags, sub_821CDC18: r30 = the profiles' sum, before the store)
+name = "GHWoRImportedChecksumHook"
+registers = ["r30"]
+[[midasm_hook]]
+address = 0x8243C1EC   # stw r10,0(r31) (sub_8243C138: r10 = r4 = the `<skeleton>_default` animation's key, before its lookup)
+name = "GHWoRImportedDefaultAnimHook"
+registers = ["r4", "r10"]
+[[midasm_hook]]
+address = 0x82509044   # bl 0x825087C8 (sub_82508FC0, making the archive manager: r4 = its archives' room, 4; r5 its files', 10000)
+name = "GHWoRImportedArchiveRoomHook"
+registers = ["r4", "r5"]
+[[midasm_hook]]
+address = 0x821CED80   # bl 0x82395820 (sub_821CED40 = CharacterProfileGetList: its 192-profile stack vector set up at r1 + 864)
+name = "GHWoRImportedProfileListHook"
+registers = ["r1"]
+[[midasm_hook]]
+address = 0x824E0DB8   # entry of sub_824E0DB8 (the CAS lookup: r3 = the part array's key, r4 = the desc_id)
+name = "GHWoRCasLookupHook"
+registers = ["r3", "r4"]
+[[midasm_hook]]
+address = 0x824E0EC0   # li r3,0 (sub_824E0DB8: no part of that desc_id)
+name = "GHWoRCasLookupMissHook"
+registers = ["r3"]
+after_instruction = true
+[[midasm_hook]]
+address = 0x821CE230   # lwz r10,12(r11) (sub_821CE160 = CharacterProfileSetStruct, profile_struct path: r3 the profile, r4 profile_struct, before its Set)
+name = "GHWoRImportedProfileSetHook"
+registers = ["r3", "r4"]

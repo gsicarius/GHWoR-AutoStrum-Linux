@@ -1,0 +1,23 @@
+{
+  "upstream": "219e568e2725feeb69852e4b035afccf099849e6",
+  "dependencies": [
+    {
+      "path": "thirdparty/rexglue-sdk",
+      "url": "https://github.com/ElGuslml/rexglue-sdk",
+      "commit": "a8a19870a0f0d81954ff01f8e8963ff8740da024",
+      "patch": "rexglue-sdk.patch"
+    },
+    {
+      "path": "recomp_launcher",
+      "url": "https://github.com/ElGuslml/RecompLauncher.git",
+      "commit": "b73c4dceb3957df6155a8eb2f8369f940592e7d5",
+      "patch": "recomp_launcher.patch"
+    },
+    {
+      "path": "native_x_renderer",
+      "url": "https://github.com/ElGuslml/NativeXRenderer.git",
+      "commit": "b092a44f290ca873f59f0b7810db91baed0d5d04",
+      "patch": null
+    }
+  ]
+}

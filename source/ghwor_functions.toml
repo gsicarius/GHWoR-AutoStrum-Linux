@@ -1,0 +1,537 @@
+# ghwor_functions.toml - Manual corrections for the analyzer (default.xex): functions it missed, [[switch_tables]] the
+# codegen mistranslates and [[midasm_hook]]s into src/. KameoRecomp's kameo_functions.toml, POTCAWERecomp's
+# potcawe_functions.toml and GRAWRecomp's yeti_functions.toml have examples of each. The hooks are GH5's
+# (GH5Recomp's gh5_functions.toml), each found here by a function matcher over both executables' instruction indexes
+# and checked instruction by instruction (docs/technical/fixes-from-gh5.md).
+
+# The C runtime's setjmp and longjmp (sub_82798F90 saves f14-f31, r13-r31, v64-v127, r1, LR and CR in the jmp_buf;
+# sub_82798C70 unwinds to it and loads them back), the same code as GH5's (179 and 197 instructions, identical). The
+# codegen turns calls to them into the host's setjmp and longjmp, keyed by the guest jmp_buf; translated as plain
+# functions, longjmp would load the registers and return to its caller instead of jumping. Only the image decoders use
+# them, as in GH5: libjpeg (sub_826D0590: setjmp at its error manager + 144, where its error function sub_826CF640
+# longjmps back) and libpng (sub_826D07B0, sub_826E35B0: setjmp at the start of the png struct, longjmp from
+# sub_826E1808 and sub_826CF708).
+setjmp_address = 0x82798F90
+longjmp_address = 0x82798C70
+
+# A feature's or a fix's hooks in a file of their own (docs/technical/development.md, "Contributing").
+includes = ["hooks/song_sync.toml", "hooks/perf_measure.toml", "hooks/lighting_job.toml", "hooks/draw_stamps.toml",
+            "hooks/note_effects.toml", "hooks/gameplay.toml", "hooks/imported_characters.toml",
+            "hooks/cloth_step.toml", "hooks/imported_venues.toml", "hooks/screen_fx.toml",
+            "hooks/imported_songs.toml", "hooks/game_memory.toml", "hooks/song_sort.toml", "hooks/song_lists.toml", "hooks/song_search.toml",
+            "hooks/clonehero.toml", "hooks/clonehero_notes.toml",
+            "hooks/lyrics.toml", "hooks/hit_engine.toml", "hooks/ingame_menu.toml",
+            "hooks/hit_window_band.toml", "hooks/script_pools.toml"]
+
+# Codegen: the registers no call passes on are local variables of each function, not fields of the PPCContext, so
+# the compiler keeps them in host registers and the __savegprlr/__restgprlr helpers are elided, as in GH5, GH Van
+# Halen, KameoRecomp, GRAWRecomp and POTCAWERecomp. non_argument_as_local (r0, r2, r11, r12) stays off: the SEH funclets
+# read r12, which the SDK does not pass them. The non-volatile vector registers stay in the context (SDK change 42), as
+# in GH5 and GH Van Halen, whose compiler passes values to its callees in them outside the calling convention (GH5's
+# v92: vor128 v92,v12,v12, then a callee's vmsum4fp128 v63,v92,v0). That pattern was not found here (no vor128 into
+# v92, nor GH5's functions), but this is the safe setting.
+non_volatile_as_local = true
+non_volatile_vectors_as_local = false
+cr_as_local = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+# The XDK's inline Interlocked operations disable one core's interrupts around their lwarx / stwcx. (mfmsr rX,
+# mtmsrd r13, ..., mtmsrd rX). By default the codegen turns the three into the SDK's process-wide recursive mutex,
+# which on four cores took 10.7 % of a core at 60 FPS and 21.7 % at 120 in a song, the job workers a fifth of their
+# time (local_docs/72, Phase 1 step 1.1b). skip_msr emits nothing for them, so each site is the host's atomic
+# operation alone. That is the console's meaning: the pair stopped interrupts on one core, never the other cores, so
+# the game's code never had these operations excluded from each other, only each made atomic. recomp-tools'
+# tools/codegen/msr_sites.py checks it by address after every codegen: 172 sites in 105 functions, each one reserved
+# load and store with register arithmetic, compares and branches, and mfmsr's register read by its restores only. The
+# SDK's own users of the lock on guest words (critical sections, spin locks, SLists) use the host's atomics; its
+# object headers' handle stash relies on the guest never writing those words, with the lock as without it.
+skip_msr = true
+
+[functions]
+# The functions that call setjmp keep their registers in the context (share_registers): the host longjmp returns
+# into their C++ frame, and the codegen restores the context it saved at the setjmp, not local variables. The guest
+# longjmp loaded r14-r31 with their values at the setjmp. None of them calls longjmp itself, so their ends (from
+# .pdata) do not move.
+0x826D0590 = { share_registers = true }   # libjpeg's guard
+0x826D07B0 = { share_registers = true }   # libpng's guards
+0x826E35B0 = { share_registers = true }
+# Branch (b) targets that the automatic analysis did not assign to any function (the first build, 2026-11-01). All
+# are small functions reached only through tail calls, each right after an unconditional end (bctr): virtual call
+# thunks (lwz r11,0(r3) / lwz r10,N(r11) / mtctr / bctr) and setters. Their callers forward to a member (lwz r3,N(r3),
+# a null check, then b), as GH5's.
+0x8259EE08 = {}   # branched to from 0x825AA590 (virtual call thunk, slot 104)
+0x8259EE18 = {}   # branched to from 0x825AA4C4 (virtual call thunk, slot 120)
+0x8259EEA8 = {}   # branched to from 0x825AA684 (virtual call thunk, slot 168)
+0x82409F18 = {}   # branched to from 0x82543410 (stores r4 at +144, a flag at +104 of r4 from the byte at +136)
+0x8260B160 = {}   # branched to from 0x8246CFAC and 0x8246CFC8 (sets the byte at +241)
+
+# The game's threads wait without spinning (src/thread_waits.cpp): four loops checked a condition again and
+# again and kept a core at 100 % each (the three job workers, the main thread at the start of a frame and while
+# it waits for the render thread, the render thread waiting for the vertical blank). Each hook spins briefly and then
+# sleeps between checks; ghwor_wait_sleep_us = 0 disables them. With ghwor_wait_smart (on) the workers block on the job
+# event, the render thread sleeps until shortly before the vertical blank, and the main thread waiting for a job group
+# (sub_82551028) watches the group's counts between passes instead of taking the queue's lock again at once.
+[[midasm_hook]]
+address = 0x825FF264   # li r4,0 (sub_825FF208: a job worker with an empty queue, before WaitForSingleObject(event, 0))
+name = "GHWoRJobWaitHook"
+# A job queued pulses the manual-reset job event (sub_82550CA0), which woke every waiting worker for one job: with
+# ghwor_job_wake_one the hook wakes one waiting worker itself and the pulse is skipped.
+[[midasm_hook]]
+address = 0x82550CA0   # lis r11,-32088 (sub_82550CA0: lwz r3,-7012(r11), the job event at 0x82A7E49C; b sub_826C31D8, PulseEvent)
+name = "GHWoRJobPulseHook"
+return_on_true = true
+[[midasm_hook]]
+address = 0x8242C51C   # cmplwi cr6,r3,0 (sub_8242C450: while (sub_825528E0(0x82A81CF8) != 0) {})
+name = "GHWoRFrameWaitHook"
+registers = ["r3"]
+[[midasm_hook]]
+address = 0x8242AC1C   # cmplw cr6,r11,r10 (sub_8242ABE8: while (frames[24] == frames[20]) {}, waiting for the render thread)
+name = "GHWoRRenderWaitHook"
+registers = ["r11", "r10"]
+[[midasm_hook]]
+address = 0x825841B0   # cmpld cr6,r3,r11 (sub_825840F0: until the vertical blank counter reaches the next value)
+name = "GHWoRVblankWaitHook"
+registers = ["r3", "r11"]
+[[midasm_hook]]
+address = 0x825842F8   # cmpld cr6,r3,r30 (sub_825840F0: until the other counter reaches the frame's last vertical blank)
+name = "GHWoRVblankWait2Hook"
+registers = ["r3", "r30"]
+# The game's two callbacks advance the counters those loops wait on: an event set right after each advance wakes the
+# waiting render thread at once (src/thread_waits.cpp).
+[[midasm_hook]]
+address = 0x8239FBD8   # lwz r10,40(r11) (sub_8239FB98, the swap callback: after the swap counter 0x8298C1F0's advance)
+name = "GHWoRSwapSignalHook"
+[[midasm_hook]]
+address = 0x8239FB80   # and r9,r4,r8 (sub_8239FB20, the vertical blank callback: after the counter 0x8298C1E0's advance)
+name = "GHWoRVblankSignalHook"
+[[midasm_hook]]
+address = 0x825510C4   # lwz r11,0(r31) (sub_82551028: the main thread waiting for a job group, after a pass)
+name = "GHWoRJobGroupWaitHook"
+registers = ["r31", "r30"]
+# The D3D library's six waits for the GPU (fences, the present, ...) call sub_822D5D60 for every check: at 120 FPS
+# the render thread spent half its time there (GH Van Halen).
+[[midasm_hook]]
+address = 0x822D5D60   # mflr r12 (entry of sub_822D5D60: a check of a wait for the GPU, its condition still false)
+name = "GHWoRGpuWaitHook"
+
+# Songs in sync with their audio (src/timer.cpp): the engine's timer replaces the 50,000,000 Hz that
+# KeQueryPerformanceFrequency reports by the original console's real timebase rate, 49,875,000; the SDK's timebase
+# runs at 50 MHz, so the game's clock ran 0.25 % fast and the notes drifted ahead of the audio.
+# ghwor_timer_fix = false disables it.
+[[midasm_hook]]
+address = 0x823A02D4   # cmplw cr6,r11,r7 (sub_823A0238: r11 = the reported frequency, r7 = 50,000,000)
+name = "GHWoRTimerFrequencyHook"
+registers = ["r7"]
+
+# A slot's kind of controller (a guitar, the drums, the singer) follows the controller played (src/players.cpp): the
+# game asks for it only when the port's controller connects, and the keyboard shares slot 0 with the first controller.
+[[midasm_hook]]
+address = 0x823D02A0   # mflr r12 (entry of sub_823D02A0: a controller port's update; r3 = the port)
+name = "GHWoRControllerPortHook"
+registers = ["r3"]
+# A drum kit on five lanes unless the launcher marks it four-lane (src/drums.cpp): the game made a kit five-lane only
+# while it held the left stick's click (a Guitar Hero kit's sign), so every other kit played on four.
+[[midasm_hook]]
+address = 0x823CFEB8   # cmpwi cr6,r11,11 (sub_823CF980, the port's state: r11 = the port's type, r30 = the port)
+name = "GHWoRDrumKitLanesHook"
+registers = ["r11", "r30"]
+# A four-lane song of the player's own on the four-lane highway whatever the kit; a five-lane kit's orange pad plays the
+# green there.
+[[midasm_hook]]
+address = 0x8217F6F4   # mr r3,r31 (sub_8217F6C8: the player's part is the drums)
+name = "GHWoRFourLaneSongHook"
+jump_address_on_true = 0x8217F748
+[[midasm_hook]]
+address = 0x8217F4D0   # bl sub_8217F410 (isRBDrum: r3 = the controller's port)
+name = "GHWoRRockBandKitHook"
+registers = ["r3"]
+jump_address_on_true = 0x8217F4D4
+[[midasm_hook]]
+address = 0x8216D744   # lis r10,2 (the end of sub_8216D480: the pads in r30's six words, r27 four lanes)
+name = "GHWoRFourLanePadsHook"
+registers = ["r27", "r30"]
+
+# Ultrawide (src/widescreen.cpp), with ghwor_ultrawide: the projection of every 16:9 view is widened (Hor+: the 3D views
+# see more at the sides; their aspect ratio is the view's size, not the SetScreen aspect), and the screen elements'
+# vertices (pixels of the 1280x720 canvas) are narrowed around the center just before they are drawn to the screen
+# (the menus, the HUD, the note highway and its notes stay 16:9), with the clip windows they draw through.
+[[midasm_hook]]
+address = 0x824C6EE0   # entry of sub_824C6EE0, a perspective projection from its frustum (f1-f4: left, right, bottom, top)
+name = "GHWoRFrustumHook"
+registers = ["f1", "f2", "f3", "f4"]
+[[midasm_hook]]
+address = 0x824D9498   # bl DrawVerticesUP in sub_824D9230 (a sprite's quad: r6 = its vertices, r7 = their stride)
+name = "GHWoRSpriteHook"
+registers = ["r6", "r7"]
+[[midasm_hook]]
+address = 0x82625AD0   # bl DrawVerticesUP in sub_826255D8 (another element's quad: the loading screen's layers)
+name = "GHWoRElementQuadHook"
+registers = ["r6", "r7"]
+[[midasm_hook]]
+address = 0x8265B65C   # bl DrawVerticesUP in sub_8265B540 (a batch of quads: r5 = vertices, r6 = data, r7 = stride)
+name = "GHWoRSpriteBatchHook"
+registers = ["r5", "r6", "r7"]
+[[midasm_hook]]
+address = 0x824D96D4   # bl SetScissorRect in sub_824D94A8 (a screen element's clip window: r4 = {x1, y1, x2, y2})
+name = "GHWoRClipWindowHook"
+registers = ["r4"]
+[[midasm_hook]]
+address = 0x822C6704   # bl DrawVerticesUP in sub_822C5D20 (a sustained note's tail: r5 = vertices, r6 = data, r7 = stride)
+name = "GHWoRTailHook"
+registers = ["r5", "r6", "r7"]
+[[midasm_hook]]
+address = 0x822C4540   # bl EndVertices in sub_822C3F78 (a sprite drawn as a grid of quads, the highway's board: r3 = device)
+name = "GHWoRMeshSpriteHook"
+registers = ["r3"]
+[[midasm_hook]]
+address = 0x822C588C   # bl EndVertices in sub_822C53A0 (the highway's depth mask, a quad of 8 byte vertices: r3 = device)
+name = "GHWoRHighwayMaskHook"
+registers = ["r3"]
+[[midasm_hook]]
+address = 0x822C8974   # bl DrawVerticesUP in sub_822C8810 (a 2D particle's quad: r5 = vertices, r6 = data, r7 = stride)
+name = "GHWoRParticleHook"
+registers = ["r5", "r6", "r7"]
+
+
+# Frame rates above 60 (src/framerate.cpp, ghwor_frame_rate_fix): the engine's clocks counted in vertical blanks
+# divide by its vertical blanks per second (the global 0x82860438, 60): the divisions use it times the emulated
+# vblank's rate over 60, so those clocks keep their speed (no visible case known). GH Van Halen's frame time hook is
+# not needed: this game's frame time is measured on the time base, as GH5's.
+[[midasm_hook]]
+address = 0x82629360   # extsw r8,r30 (sub_826291F8: a vblank clock's vblanks into seconds, r30 = vblanks per second)
+name = "GHWoRVblankClockHook"
+registers = ["r30"]
+[[midasm_hook]]
+address = 0x82629588   # extsw r11,r30 (sub_826291F8: seconds back into vblanks, r30 = vblanks per second)
+name = "GHWoRVblankClockHook"
+registers = ["r30"]
+# Script waits counted in game frames ("Wait N gameframes", waitonegameframe, waitgameframes, Yield, and the compiled
+# scripts' waits): above 60 Hz they last the console's N / 60 s.
+[[midasm_hook]]
+address = 0x8256B2A0   # entry of sub_8256B2A0 (a type 1 game-frame wait set: r3 = the wait, r4 = N)
+name = "GHWoRFrameWaitSetHook"
+registers = ["r3", "r4"]
+[[midasm_hook]]
+address = 0x8256B250   # entry of sub_8256B250 (a type 8 game-frame wait set: r3 = the wait, r4 = N)
+name = "GHWoRFrameWaitSetHook"
+registers = ["r3", "r4"]
+[[midasm_hook]]
+address = 0x8256B5E4   # addi r11,r11,-1 (sub_8256B5A0: a game-frame wait's count above 0, r3 = the wait)
+name = "GHWoRFrameWaitCountHook"
+registers = ["r3", "r11"]
+# Button presses polled by scripts (ControllerMake) last one frame: a script whose waits are held above 60 Hz is given
+# the presses of the frames it skipped.
+[[midasm_hook]]
+address = 0x824CD5B0   # bgt cr6 (sub_824CD3D8: a controller's input state updated, r30 = the state, r9 = the pressed bits)
+name = "GHWoRInputUpdateHook"
+registers = ["r30", "r9"]
+[[midasm_hook]]
+address = 0x824D58C8   # entry of sub_824D58C8 (the script function ControllerMake: r4 = the script)
+name = "GHWoRButtonPollHook"
+registers = ["r4"]
+[[midasm_hook]]
+address = 0x824D5988   # addi r1,r1,112 (sub_824D58C8's exit, every path)
+name = "GHWoRButtonPollEndHook"
+# The same for Star Power by Select: the script check_for_star_power (0xB1330633) tests the press in its CFunc, not
+# through ControllerMake.
+[[midasm_hook]]
+address = 0x821E77B0   # entry of sub_821E77B0 (the script function check_for_star_power_CFunc: r4 = the script)
+name = "GHWoRStarPowerPollHook"
+registers = ["r4"]
+[[midasm_hook]]
+address = 0x821E7DC8   # addi r1,r1,1568 (sub_821E77B0's exit after its state 2)
+name = "GHWoRStarPowerPollEndHook"
+[[midasm_hook]]
+address = 0x821E7F10   # addi r1,r1,1568 (sub_821E77B0's other exit, a branch target: every other path)
+name = "GHWoRStarPowerPollEndHook"
+# The frames' real length (src/framerate.cpp: what is counted in frames above 60 Hz keeps the console's time by it when
+# the frame rate falls below the chosen one), measured once a frame on the main thread.
+[[midasm_hook]]
+address = 0x8242C57C   # addi r1,r1,128 (sub_8242C450: the main thread's frame, at its end; GH5's 0x82413BCC)
+name = "GHWoRMainFrameHook"
+# The 3D scene drawn every frame (src/split_render.cpp, ghwor_scene_every_frame, off by default): the engine's split
+# render mode written to 0 in both copies of the render state before the main thread counts the frame's kind.
+[[midasm_hook]]
+address = 0x8242C46C   # lwz r11,1896(r31) (sub_8242C450: the main thread's frame, the split render mode)
+name = "GHWoRSplitRenderHook"
+# D3D's fence stamps in the header of the vertex or index buffer SetStreamSource or SetIndices unbinds, written through
+# the view of physical memory the page watches do not protect (src/fence_stamps.cpp); true skips the game's store.
+[[midasm_hook]]
+address = 0x822D4D50   # stw r11,8(r28) (sub_822D4CC0, SetStreamSource), then b 0x822D4DA8
+name = "GHWoRStreamFenceHook"
+registers = ["r11", "r28"]
+jump_address_on_true = 0x822D4DA8
+[[midasm_hook]]
+address = 0x822D4E94   # stw r11,8(r30) (sub_822D4E68, SetIndices), then b 0x822D4EEC
+name = "GHWoRIndicesFenceHook"
+registers = ["r11", "r30"]
+jump_address_on_true = 0x822D4EEC
+# The whammy on a sustain is told by the frame (the bar's movement since the previous frame, a countdown of 5 frames,
+# 5 frames in a row to turn a star power sustain blue or back): above 60 Hz over a 60th of a second and 5 / 60 s, in
+# frames of their measured length.
+[[midasm_hook]]
+address = 0x82180BA0   # mflr r12 (sub_82180BA0: a player's update in a song, every frame; src/keyboard.cpp)
+name = "GHWoRSongFrameHook"
+# A controller on Guitar Hero III's layout (gamepad_guitar_layout = "gh3"): the gameplay's functions take it for a
+# controller, not a guitar, so the game's own controller code plays it (src/controller_layout.cpp). Each right after
+# `bl sub_8217F110` (its answer in r3, the port still in r4).
+[[midasm_hook]]
+address = 0x82185CD8   # lwz r10,24(r30) (sub_82185C60: the frets and the strum; the player in r28)
+name = "GHWoRControllerReadHook"
+registers = ["r3", "r4", "r28"]
+[[midasm_hook]]
+address = 0x821810F0   # stb r3,99(r1) (sub_82180BA0: the input logic's controller rules)
+name = "GHWoRControllerLayoutHook"
+registers = ["r3", "r4"]
+[[midasm_hook]]
+address = 0x821E7AB8   # clrlwi r11,r3,24 (check_for_star_power_CFunc: Star Power on the D-pad)
+name = "GHWoRControllerLayoutHook"
+registers = ["r3", "r4"]
+[[midasm_hook]]
+address = 0x8218CA20   # clrlwi r11,r29,24 (sub_8218C8A8, ControlWhammyPitchShift's: the whammy bar on a stick)
+name = "GHWoRControllerLayoutHook"
+registers = ["r3", "r4"]
+[[midasm_hook]]
+address = 0x8216D518   # clrlwi r11,r3,24 (sub_8216D480, ButtonCheckerPerFrame's)
+name = "GHWoRControllerLayoutHook"
+registers = ["r3", "r4"]
+[[midasm_hook]]
+address = 0x821880C0   # clrlwi r11,r3,24 (sub_82188020, ButtonCheckerPerFrame's and the input logic's)
+name = "GHWoRControllerLayoutHook"
+registers = ["r3", "r4"]
+[[midasm_hook]]
+address = 0x8217FBE4   # clrlwi r11,r11,24 (sub_8217FA40, GetHeldPattern's: its inline guitar check, the port in r31)
+name = "GHWoRControllerLayoutHeldHook"
+registers = ["r11", "r31"]
+# Extended sustains on the controller code (src/controller_layout.cpp): the frets held at each read, a hit, the chord
+# rule's flag (every fret let go since the last hit) asked of the chord's own frets only, and the sustain's check (some
+# of the note's frets held count as all while an earlier note's fret still sustains).
+[[midasm_hook]]
+address = 0x82185F64   # cmpwi cr6,r25,0 (sub_82185C60's controller path: the player in r28, the frets held in r29)
+name = "GHWoRControllerFretsHook"
+registers = ["r28", "r29"]
+[[midasm_hook]]
+address = 0x82181AB4   # li r11,0 (sub_82180BA0: a gem hit; the player in r27)
+name = "GHWoRControllerHitHook"
+registers = ["r27"]
+[[midasm_hook]]
+address = 0x82181BD8   # cmpwi cr6,r11,1 (sub_82180BA0: a controller's chord, the player's flag +0x180E0 in r11)
+name = "GHWoRControllerChordHook"
+registers = ["r11", "r26", "r27"]
+[[midasm_hook]]
+address = 0x8218F1E4   # li r11,1 (sub_8218ED00: a sustain's frame, its frets let go ended; the whole sustain's check)
+name = "GHWoRControllerSustainHook"
+registers = ["r24", "r25", "r26", "r31"]
+[[midasm_hook]]
+address = 0x821870B4   # clrlwi r11,r3,24 (sub_82186FF8, the whammy's movement: IsGuitarController's answer in r3)
+name = "GHWoRControllerWhammyHook"
+registers = ["r3", "r31"]
+[[midasm_hook]]
+address = 0x82187120   # fsubs f0,f30,f0 (sub_82186FF8, a guitar: the bar's position minus the previous frame's)
+name = "GHWoRWhammyHook"
+registers = ["r31", "f30", "f0"]
+[[midasm_hook]]
+address = 0x82187244   # fsubs f12,f30,f0 (sub_82186FF8, another controller: the first axis minus the previous frame's)
+name = "GHWoRWhammyHook"
+registers = ["r31", "f30", "f0"]
+[[midasm_hook]]
+address = 0x82187258   # fsubs f0,f29,f0 (sub_82186FF8, another controller: the second axis minus the previous frame's)
+name = "GHWoRWhammy2Hook"
+registers = ["r31", "f29", "f0"]
+[[midasm_hook]]
+address = 0x82186F94   # fsubs f13,f0,f13 (sub_82186E08, the touch strip: its position minus the previous frame's)
+name = "GHWoRWhammyHook"
+registers = ["r31", "f0", "f13"]
+[[midasm_hook]]
+address = 0x82187140   # lfs f13,16216(r11) (sub_82186FF8, a guitar: r29 = 5, the countdown its store and a bot's store)
+name = "GHWoRWhammyCountdownHook"
+registers = ["r29"]
+[[midasm_hook]]
+address = 0x82187278   # lfs f13,16216(r11) (sub_82186FF8: r29 = 5, the countdown both axes store)
+name = "GHWoRWhammyCountdownHook"
+registers = ["r29"]
+[[midasm_hook]]
+address = 0x82186FC0   # stwx r9,r31,r8 (sub_82186E08: the whammy countdown, 5 frames)
+name = "GHWoRWhammyCountdownHook"
+registers = ["r9"]
+[[midasm_hook]]
+address = 0x8218EB24   # cmpwi cr6,r11,5 (sub_8218E9A0: frames in a row of whammying, r30 = the count's address)
+name = "GHWoRWhammyStateHook"
+registers = ["r30", "r11"]
+[[midasm_hook]]
+address = 0x8218EC10   # cmpwi cr6,r11,5 (sub_8218E9A0: frames in a row of not whammying, r10 = the count's address)
+name = "GHWoRWhammyStateHook"
+registers = ["r10", "r11"]
+# The loading screen's animations step by the frame: above 60 Hz each step is scaled by the frame's length in 60ths of a
+# second, each animation measuring its own frames (the render thread draws it while the main thread loads).
+[[midasm_hook]]
+address = 0x825F9E30   # after fmuls f31,f13,f12 (sub_825F9D10: the spinning star, f31 = its turn each frame, 0.175 radians times DisplayLoadingScreen's speed)
+name = "GHWoRLoadingStarHook"
+registers = ["f31"]
+[[midasm_hook]]
+address = 0x8243190C   # add r11,r10,r11 (sub_824318C0: DisplayLoadingScreen's icon, its angle plus its step, r10 = the step in degrees)
+name = "GHWoRLoadingSpinnerHook"
+registers = ["r10"]
+[[midasm_hook]]
+address = 0x825FA198   # fadds f0,f0,f29 (sub_825F9F70's mode 2: a wave's phase plus its step, f29)
+name = "GHWoRLoadingWaveHook"
+registers = ["f29"]
+[[midasm_hook]]
+address = 0x825FA1A8   # fadds f0,f13,f0 (sub_825F9F70's mode 2: the other phase plus its step, f0)
+name = "GHWoRLoadingWave2Hook"
+registers = ["f0"]
+
+# The screen effects each turned off by an option (src/screen_fx.cpp, ghwor_fx_*): the effects' composite
+# (sub_82641110, two passes) picks its shader variants and chooses how each pass draws by testing a word of flags, one
+# bit per effect, through sub_8252F3E8, as the effects' own passes do (GH5's composite read the word itself, three
+# times): each test loses the bits of the effects turned off.
+[[midasm_hook]]
+address = 0x8252F428   # and r9,r10,r11 (sub_8252F3E8, the effects' test), after lwz r10,4(r31): r10 = the flags
+name = "GHWoRScreenFxFlagsHook"
+registers = ["r10"]
+
+# Quitting from the main menu (src/quit_prompt.cpp): once per frame, the hook looks the main menu's own element up in
+# the game's element table and offers the SDK's quit prompt (B) while it exists and no dialog box does.
+[[midasm_hook]]
+address = 0x8242C510   # stfd f0,-19760(r7) (sub_8242C450: the main thread's frame, before its wait)
+name = "GHWoRQuitPromptHook"
+
+# Above 60 Hz (src/framerate.cpp): the strings' 62 Hz vibration, which 60 FPS shows as a 2 Hz wobble, and their fade of
+# 0.99 a frame, as at 60 (GH5's; this game reads both once and keeps them: the fade is applied each frame by that
+# frame's length, where it is used).
+[[midasm_hook]]
+address = 0x82100950   # fmuls f11,f12,f0 (sub_82100910, each string each frame: the amplitude times the fade of +68, f12)
+name = "GHWoRStringFadeHook"
+registers = ["f12"]
+[[midasm_hook]]
+address = 0x821008E8   # stfs f1,76(r30) (sub_821005F0, the strings' frequency from the script global 0xFD146572)
+name = "GHWoRStringFrequencyHook"
+registers = ["f1"]
+
+# GH Metallica's of 2026-11-11 (src/debug_menu.cpp, src/intro.cpp): script globals read as 1 in given scripts only.
+# The game's debug menu offered in the main and pause menus (ghwor_debug_menu: enable_button_cheats in the scripts that
+# build them), and the boot's videos shortened (ghwor_skip_intro: autolaunch_go in destroy_loading_screen, the logos
+# killed once the game has loaded; g_skip_intro_movie in guitar_startup_spawned, the intro movie not played). The script
+# interpreter's statement (sub_823A4820, r31 = the script, its name at +244) evaluates expressions with sub_823E6600 at
+# two places (none of these addresses is a branch target); sub_8239B040 resolves a "$name" component (r3) to the
+# global's value. GH5's sub_823B3220, sub_8254BB50 and sub_823AAB98 (tools/port/map2.pkl), the same instructions around
+# each hook (sub_8239B040 identical but for its data addresses).
+[[midasm_hook]]
+address = 0x823A49B8   # lwz r3,16(r31), before bl 0x823E6600 at 0x823A49BC
+name = "GHWoRScriptEvalEnterHook"
+registers = ["r31"]
+[[midasm_hook]]
+address = 0x823A49C0   # stw r3,16(r31), after it
+name = "GHWoRScriptEvalLeaveHook"
+[[midasm_hook]]
+address = 0x823A4D20   # bl 0x823E6600 (the other evaluation, when bne 0x823A4D2C is not taken)
+name = "GHWoRScriptEvalEnterHook"
+registers = ["r31"]
+[[midasm_hook]]
+address = 0x823A4D24   # stw r3,16(r31), after it
+name = "GHWoRScriptEvalLeaveHook"
+[[midasm_hook]]
+address = 0x8239B040   # lbz r11,2(r3) (the entry of sub_8239B040): r3 = the component
+name = "GHWoRGlobalResolveHook"
+registers = ["r3"]
+return_on_true = true
+[[midasm_hook]]
+address = 0x825196CC   # addi r1,r1,112 at the end of sub_82519660 (the online matchmaker's times, read from the settings)
+name = "GHWoRMatchmakerHook"
+registers = ["r31"]
+[[midasm_hook]]
+address = 0x823D7298   # mr r4,r3 in sub_823D7288 (a text's key -> its text in the player's language: r3 = the key)
+name = "GHWoRTextKeyHook"
+registers = ["r3"]
+[[midasm_hook]]
+address = 0x82504670   # lis r11,-32102 (the entry of sub_82504670, the script function IsXENONorWINDX): r4 = the script
+name = "GHWoRPlatformHook"
+registers = ["r3", "r4"]
+return_on_true = true
+
+# The camera's cuts (src/camera_cuts.cpp, ghwor_camera_cut_reset): with NativeXRenderer's DLAA, DLSS or FSR 3.1 their
+# history starts again at each new shot of a song (NativeXRenderer's D158). The cut is marked where the cut script
+# CameraCuts_StartCallback (0xA5BB57BB) tells the band of it, carried with the frame the main thread hands over, and the
+# reset asked for as the render thread takes that frame, before its draws.
+[[midasm_hook]]
+address = 0x8215F4F8   # mflr r12 (entry of sub_8215F4F8, the script function BandManager_NotifyAllOfCameraCut)
+name = "GHWoRCameraCutHook"
+[[midasm_hook]]
+address = 0x8255A0FC   # stw r8,136(r31) (sub_82559FD0: the frame handed to the render thread, r8; 0 = none)
+name = "GHWoRFrameHandOffHook"
+registers = ["r8"]
+[[midasm_hook]]
+address = 0x8255343C   # stw r9,140(r31) (sub_825533F8: the render thread takes the frame handed over)
+name = "GHWoRFrameTakenHook"
+
+# Guitar Hero World Tour's Star Power sound (src/star_power_reverb.cpp, ghwor_star_power_reverb, off: every hook returns
+# at once). World Tour sent the player's instrument to a send stack of its own (echo, sfxreverb, highpass) while his
+# Star Power was on; this game keeps the scripts and the structs but only raises the send to the venue's reverb. The
+# boot creates World Tour's stack on the engine's free slot 2, right after the venue's on slot 1, and Star Power sends
+# the player's tracks there with World Tour's settings. The engine's send applied at once read the next slot's volume
+# (harmless while slot 2 was always 0): read from the slot being set, for slot 2, and for slot 1 while slot 2 sends.
+# The song player's clean-up cuts slot 2's sends of the tracks still there (at a song's load, before the stems' are
+# destroyed) and mutes the stack's tail, a track's destruction removes its own; the pause mutes slot 2 with slot 1.
+[[midasm_hook]]
+address = 0x82512980   # b 0x82512988 (sub_82512900, CreateEffectSendStack: the stack created, r30 = its slot)
+name = "GHWoRStarPowerStackHook"
+registers = ["r1", "r30"]
+[[midasm_hook]]
+address = 0x820D7148   # mflr r12 (entry of sub_820D7148: r3 = the SAP, r4 = the player, f1 = the send's volume)
+name = "GHWoRStarPowerSendHook"
+registers = ["r1", "r3", "r4", "f1"]
+return_on_true = true
+[[midasm_hook]]
+address = 0x820D9688   # lfs f1,76(r11) (sub_820D95C0, a send applied at once: r11 = the track r31 + 32 * slot r29)
+name = "GHWoRTrackSendFixHook"
+registers = ["r11", "r29", "r31"]
+[[midasm_hook]]
+address = 0x820D6B30   # mflr r12 (entry of sub_820D6B30: the song player's clean-up, at init, load and deinit)
+name = "GHWoRStarPowerCleanupHook"
+registers = ["r1"]
+[[midasm_hook]]
+address = 0x823BECF0   # mflr r12 (entry of sub_823BECF0, MuteEffectSend / UnMuteEffectSend: r3 = slot, r4 = mute)
+name = "GHWoRStarPowerMuteHook"
+registers = ["r1", "r3", "r4"]
+
+# The launcher's Mods > Sound (src/mods.cpp, docs/technical/mods.md, local_docs/50): the whammy's bend of a held sustain
+# held at 1 with ghwor_whammy_sound off, and the instrument's track kept at ghwor_miss_volume percent on a miss.
+[[midasm_hook]]
+address = 0x8218CB3C   # bl 0x820D6CE0 (sub_8218C8A8: the local player's whammy bend, f1)
+name = "GHWoRWhammySoundHook"
+registers = ["f1"]
+[[midasm_hook]]
+address = 0x820D2A88   # mflr r12 (entry of sub_820D2A88, the instrument's volume ramp: r3 = the stream state, r4 = player - 1, r5 = the flag)
+name = "GHWoRMissVolumeHook"
+registers = ["r3", "r4", "r5"]
+[[midasm_hook]]
+address = 0x820D2B70   # mr r6,r29 (sub_820D2A88, one stream: before bl 0x820D9940 with f1 = the target, f31 = the time)
+name = "GHWoRMissVolumeSingleHook"
+registers = ["r30", "f1", "f31"]
+[[midasm_hook]]
+address = 0x820D2D50   # lis r10,-32256 (sub_820D2A88, several streams: before f1 is stored at +28 of [r31 + 16])
+name = "GHWoRMissVolumeMultiHook"
+registers = ["r30", "f1", "f31"]
+# The highway see-through (ghwor_highway_opacity below 100): the prepass window's flag cleared (src/mods.cpp).
+[[midasm_hook]]
+address = 0x82581C7C   # addi r1,r1,128 (sub_82581BC0, a window element made: after viewportrenderpre was read into +604)
+name = "GHWoRHighwayPrepassHook"
+registers = ["r30"]
+# The highway's picture changed at each song's start (src/highway_images.cpp).
+[[midasm_hook]]
+address = 0x82182EA8   # mflr r12 (entry of sub_82182EA8, GeneratePosTable: a highway made at a song's start)
+name = "GHWoRHighwaySongHook"
+# The highway's Star Power and band moment effects at the highway's scale (src/highway_effects.cpp).
+[[midasm_hook]]
+address = 0x823C6BF0   # mflr r12 (entry of sub_823C6BF0, CreateScreenElement: r3 = its params)
+name = "GHWoRHighwayEffectCreateHook"
+registers = ["r3"]
+[[midasm_hook]]
+address = 0x823D4DA4   # lwz r11,0(r31) (sub_823D4B38, SE_SetProps: before this->SetProperties(params); r31 = the element, r29 = the params)
+name = "GHWoRHighwayEffectPropsHook"
+registers = ["r31", "r29"]
+[[midasm_hook]]
+address = 0x8219F524   # bl sub_823D41C8 (sub_8219F3A0, a sustain's flash: f1, f2 = its scale)
+name = "GHWoRSustainFlashScaleHook"
+registers = ["f1", "f2"]
