@@ -145,6 +145,35 @@ def release_file(name):
     raise FileNotFoundError(f"Descarga {name} desde Releases y colócalo en {ROOT}")
 
 
+def create_shortcut(game):
+    def desktop_value(value):
+        return str(value).replace("\\", "\\\\").replace("\n", "\\n")
+
+    # Exec uses a second escaping layer for quoted arguments.
+    command = str(ROOT / "play.sh").replace("\\", "\\\\")
+    for char in ('"', '`', '$'):
+        command = command.replace(char, "\\" + char)
+    command = desktop_value(command.replace("%", "%%"))
+    desktop = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Guitar Hero WoR - AutoStrum\n"
+        f'Exec="{command}"\n'
+        f"Path={desktop_value(game)}\n"
+        f"Icon={desktop_value(game / 'icon.svg')}\n"
+        "Terminal=false\n"
+        "Categories=Game;\n"
+        "StartupWMClass=GHWoRRecomp\n"
+    )
+    name = "GHWoR-AutoStrum-Linux.desktop"
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    applications = data_home / "applications"
+    applications.mkdir(parents=True, exist_ok=True)
+    for path in (ROOT / name, applications / name):
+        path.write_text(desktop, encoding="utf-8")
+        path.chmod(0o755)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("iso", type=Path)
@@ -165,7 +194,8 @@ def main():
         if (game / "userdata").exists():
             raise ValueError("Ya existen partidas. Conserva una copia antes de restaurar.")
         unpack(release_file(BACKUP), game)
-    print("Listo. Ejecuta ./play.sh")
+    create_shortcut(game)
+    print("Listo. Abre Guitar Hero WoR - AutoStrum desde el menú de aplicaciones o el archivo .desktop.")
 
 
 if __name__ == "__main__":

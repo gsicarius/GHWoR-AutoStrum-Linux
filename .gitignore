@@ -1,5 +1,9 @@
 /dist/
 /game/
+/GHWoR-AutoStrum-Linux.desktop
+/GHWoR-AutoStrum-Linux-x86_64.tar.gz
+/GHWoR-partidas-y-logros.tar.gz
+/SHA256SUMS
 *.iso
 *.xiso
 __pycache__/

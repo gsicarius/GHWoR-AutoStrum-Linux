@@ -12,8 +12,9 @@ Requiere Python 3.12+, Vulkan y las bibliotecas del sistema que usa el port. Com
 
 ```bash
 ./install.py "/ruta/a/Warriors of Rock.iso" --restore-saves
-./play.sh
 ```
+
+El instalador crea un acceso directo `GHWoR-AutoStrum-Linux.desktop` en el repositorio y registra **Guitar Hero WoR - AutoStrum** en el menú de aplicaciones. También puedes ejecutar `./play.sh`.
 
 Omite `--restore-saves` para iniciar sin el respaldo. Se extrae tu ISO local en `game/assets` y el ejecutable se instala en `game/`. AutoStrum está activado y puede configurarse desde F4 → Juego. La ISO debe contener el `default.xex` con CRC32 62201F03.
 
